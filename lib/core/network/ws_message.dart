@@ -85,9 +85,31 @@ abstract final class WsEvents {
   ///
   /// ⚠️ 오류가 아니다. `forced=false` 를 다시 보내도 또 올 수 있다.
   static const runningGoalPending = 'RUNNING_GOAL_PENDING';
+
+  // ── 확정 뒤 대기 (러닝 세션 서버) ─────────────────────────────
+
+  /// 확정된 방의 대기실에 연결을 등록한다. ack는 [runningWaiting].
+  ///
+  /// ⚠️ **방 상태를 바꾸지 않는다.** 대기 중 알림([runningReady]·
+  /// [runningMembersUpdated])을 받게 할 뿐이다 — 시작은 여전히
+  /// [runningStart]가 일으킨다.
+  static const runningWait = 'RUNNING_WAIT';
+
+  /// [runningWait]의 ack. 남은 참가자 명단을 싣는다.
+  static const runningWaiting = 'RUNNING_WAITING';
+
+  /// 곧 시작한다 (S→C). 매칭 SSE의 같은 이름 이벤트와 data가 같다.
+  static const runningReady = 'RUNNING_READY';
+
+  /// 대기 명단이 바뀌었다 (S→C). data는 [runningWaiting]과 같은 모양이다.
+  static const runningMembersUpdated = 'RUNNING_MEMBERS_UPDATED';
+
+  /// 확정 뒤, 시작 전에 나간다. ack는 [runningLeft].
+  static const runningLeave = 'RUNNING_LEAVE';
+  static const runningLeft = 'RUNNING_LEFT';
 }
 
-/// `ERROR`의 `code` 11종.
+/// `ERROR`의 `code` 12종.
 ///
 /// **대부분은 로그로 끝나지만 넷은 다르다.** 서버가 무엇을 하라고 말해주는
 /// 코드들이라 [needsRestart]로 갈라 둔다.
@@ -141,6 +163,12 @@ enum WsErrorCode {
   notRoomPlayer,
   invalidRoomState,
 
+  /// 이미 뛰기 시작한 사람이 `RUNNING_LEAVE`를 보냈다.
+  ///
+  /// ⚠️ **나가기 실패가 아니라 "러닝 중"이라는 뜻이다.** 그만두려면
+  /// `RUNNING_FINISH`(`forced=true`)로 끝내야 한다 — 러닝 화면으로 보낸다.
+  runningLeaveUnavailable,
+
   /// 명세에 없는 코드. 서버가 늘렸을 수 있다.
   unknown;
 
@@ -181,6 +209,7 @@ enum WsErrorCode {
     'ROOM_NOT_FOUND' => WsErrorCode.roomNotFound,
     'NOT_ROOM_PLAYER' => WsErrorCode.notRoomPlayer,
     'INVALID_ROOM_STATE' => WsErrorCode.invalidRoomState,
+    'RUNNING_LEAVE_UNAVAILABLE' => WsErrorCode.runningLeaveUnavailable,
     _ => WsErrorCode.unknown,
   };
 }

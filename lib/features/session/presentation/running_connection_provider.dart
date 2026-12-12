@@ -10,8 +10,10 @@ import 'package:runiverse/core/network/ws_message.dart';
 import 'package:runiverse/features/auth/presentation/auth_provider.dart';
 import 'package:runiverse/features/record/presentation/record_provider.dart';
 import 'package:runiverse/features/session/data/http_running_room_repository.dart';
+import 'package:runiverse/features/session/data/ws_room_wait_channel.dart';
 import 'package:runiverse/features/session/data/ws_running_channel.dart';
 import 'package:runiverse/features/session/domain/finish_outcome.dart';
+import 'package:runiverse/features/session/domain/room_wait_channel.dart';
 import 'package:runiverse/features/session/domain/running_channel.dart';
 import 'package:runiverse/features/session/domain/running_room.dart';
 import 'package:runiverse/features/session/domain/running_room_repository.dart';
@@ -47,6 +49,25 @@ final runningChannelFactoryProvider = Provider<RunningChannelFactory>(
           // ⚠️ **핸드셰이크 403에는 읽을 몸통이 없다.** 버전 API로 다시 물어
           // 앱이 낡은 것인지 가린다 — 방 권한 같은 다른 403까지 멈추면
           // 멀쩡한 러닝이 연결을 잃는다(작업 가이드).
+          onForbidden: () =>
+              ref.read(appUpdateProvider.notifier).blockedByVersion(),
+        ),
+      ),
+);
+
+/// 확정 뒤 대기 연결 하나를 만드는 법. [runningChannelFactoryProvider]와 같은
+/// 이유로 provider다 — 테스트가 가짜로 갈아 끼운다.
+///
+/// **주소가 러닝 연결과 같다.** 대기도 러닝 WS의 일이고, 서버는 같은 사용자의
+/// 연결을 하나만 남긴다 — 그래서 출발 전에 이것을 먼저 닫는다.
+typedef RoomWaitChannelFactory = RoomWaitChannel Function(WsAccessToken token);
+
+final roomWaitChannelFactoryProvider = Provider<RoomWaitChannelFactory>(
+  (ref) =>
+      (token) => WsRoomWaitChannel(
+        WsClient(
+          url: '${AppConfig.wsBaseUrl}/api/v1/ws/running',
+          token: token,
           onForbidden: () =>
               ref.read(appUpdateProvider.notifier).blockedByVersion(),
         ),
@@ -486,14 +507,25 @@ class RunningConnectionController extends Notifier<RunningConnectionState> {
   /// ⚠️ **실패해도 화면은 나간다.** 사용자를 준비 화면에 가둘 이유가 없다 —
   /// 남은 방은 다음 시작의 409 정리 경로가 다시 맡는다. 돌려주는 값은 서버가
   /// 받아들였는가이고, 부른 쪽이 상태를 다시 읽을지 정하는 데 쓴다.
-  Future<bool> cancelPending() async {
+  ///
+  /// ## ⚠️ REST가 아니라 러닝 WS의 `RUNNING_LEAVE`로 나간다
+  ///
+  /// 러닝 세션 서버가 맡은 뒤로 혼자 달리기는 만들자마자 확정이라,
+  /// `POST /match-rooms/leave`는 늘 `409 MATCH_LEAVE_UNAVAILABLE`이다(명세 5-A).
+  /// 나가기용 연결은 답을 받으면 바로 닫는다.
+  Future<bool> cancelPending(int runningRoomId) async {
     await close();
+    final channel = ref.read(roomWaitChannelFactoryProvider)(_accessToken);
     try {
-      await ref.read(runningRoomRepositoryProvider).cancelPending();
-      return true;
-    } on RunningRoomException catch (error) {
-      debugPrint('[running] 준비 중인 방을 없애지 못했다 · ${error.failure.name}');
+      final outcome = await channel.leave(runningRoomId);
+      if (outcome is LeaveConfirmed) return true;
+      debugPrint('[running] 준비 중인 방을 없애지 못했다 · $outcome');
       return false;
+    } on Object catch (error) {
+      debugPrint('[running] 준비 중인 방을 없애지 못했다 · $error');
+      return false;
+    } finally {
+      await channel.close();
     }
   }
 

@@ -41,9 +41,38 @@ final recordClockProvider = Provider<DateTime Function()>(
 /// 화면을 닫으면 버린다(`autoDispose`) — 상세는 무거워서(구간이 10m 단위로
 /// 수백 개다) 들고 있을 이유가 없다. 직접 만든 provider는 기본이 아니라서
 /// 붙여야 한다(Riverpod 3).
-final runDetailProvider = FutureProvider.autoDispose.family<RunDetail, int>(
-  (ref, runningRoomId) =>
-      ref.read(runRecordRepositoryProvider).byRoom(runningRoomId),
+final runDetailProvider = FutureProvider.autoDispose.family<RunDetail, int>((
+  ref,
+  runningRoomId,
+) async {
+  final repository = ref.read(runRecordRepositoryProvider);
+  final waits = ref.read(runDetailSettleWaitsProvider);
+  var detail = await repository.byRoom(runningRoomId);
+
+  // ⚠️ **내 결과가 아직 "달리는 중"이면 다시 받는다.**
+  //
+  // 러닝은 러닝 세션 서버가 끝내고, 결과는 몇 초 뒤에 메인으로 넘어온다.
+  // 종료 확인(`RUNNING_FINISHED`)을 받은 직후 물으면 내 줄이 `RUNNING`이라
+  // 요약이 앱 값으로 떨어지고 상세에는 "아직 달리는 중"이 뜬다.
+  //
+  // 정해진 횟수만 기다린다. 그래도 안 넘어왔으면 그때 받은 것을 보여 준다 —
+  // 다시 열면 또 받는다.
+  for (final wait in waits) {
+    final mine = detail.players.where((it) => it.isMe).firstOrNull;
+    if (mine == null || !mine.isRunning) break;
+    debugPrint('[record] 내 결과가 아직 넘어오지 않았다 · $wait 뒤 다시');
+    await Future<void>.delayed(wait);
+    if (!ref.mounted) return detail;
+    detail = await repository.byRoom(runningRoomId);
+  }
+  return detail;
+});
+
+/// 내 결과가 넘어오기를 기다리며 다시 받는 간격. 합이 기다리는 상한이다.
+///
+/// **테스트가 갈아 끼운다.** 실제로 몇 초씩 기다리게 할 수 없다.
+final runDetailSettleWaitsProvider = Provider<List<Duration>>(
+  (ref) => List.filled(10, const Duration(seconds: 2)),
 );
 
 final recordControllerProvider =

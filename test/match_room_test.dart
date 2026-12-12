@@ -15,6 +15,12 @@ import 'package:runiverse/features/session/data/fake_user_status_repository.dart
 import 'package:runiverse/features/session/domain/user_status.dart';
 import 'package:runiverse/features/session/domain/user_status_repository.dart';
 import 'package:runiverse/features/session/presentation/user_status_provider.dart';
+import 'package:runiverse/features/session/presentation/running_connection_provider.dart';
+
+import 'package:runiverse/core/network/ws_message.dart';
+import 'package:runiverse/features/session/domain/room_wait_channel.dart';
+
+import 'fake_room_wait_channel.dart';
 
 /// 매칭 스트림을 **언제 붙이고 언제 끊는가.**
 ///
@@ -60,6 +66,9 @@ void main() {
       overrides: [
         analyticsProvider.overrideWithValue(analytics),
         matchStreamProvider.overrideWithValue(stream),
+        roomWaitChannelFactoryProvider.overrideWithValue(
+          (_) => FakeRoomWaitChannel(),
+        ),
         userStatusRepositoryProvider.overrideWithValue(statuses),
       ],
     );
@@ -95,6 +104,9 @@ void main() {
       final container = ProviderContainer(
         overrides: [
           matchStreamProvider.overrideWithValue(stream),
+          roomWaitChannelFactoryProvider.overrideWithValue(
+            (_) => FakeRoomWaitChannel(),
+          ),
           userStatusRepositoryProvider.overrideWithValue(statuses),
         ],
       );
@@ -231,13 +243,18 @@ void main() {
       ProviderContainer container,
       FakeMatchStream stream,
       FakeMatchRepository matches,
+      List<FakeRoomWaitChannel> waits,
     })
     buildWithRepo({MatchFailure? cancelFailure}) {
       final stream = FakeMatchStream();
       final matches = FakeMatchRepository(cancelFailure: cancelFailure);
+      final waits = <FakeRoomWaitChannel>[];
       final container = ProviderContainer(
         overrides: [
           matchStreamProvider.overrideWithValue(stream),
+          roomWaitChannelFactoryProvider.overrideWithValue(
+            (_) => FakeRoomWaitChannel.into(waits),
+          ),
           matchRepositoryProvider.overrideWithValue(matches),
           // 나가기가 남겨 둔 방 번호를 지운다. 진짜는 플랫폼 채널을 탄다.
           matchRoomStoreProvider.overrideWithValue(InMemoryMatchRoomStore()),
@@ -248,7 +265,12 @@ void main() {
       );
       addTearDown(container.dispose);
       container.read(matchRoomProvider);
-      return (container: container, stream: stream, matches: matches);
+      return (
+        container: container,
+        stream: stream,
+        matches: matches,
+        waits: waits,
+      );
     }
 
     test('취소를 보내고 스트림을 닫고 방을 비운다', () async {
@@ -281,13 +303,219 @@ void main() {
       final app = buildWithRepo(cancelFailure: MatchFailure.network);
       app.container.read(matchRoomProvider.notifier).connect();
       await Future<void>.delayed(Duration.zero);
-      app.stream.emit(MatchRoomUpdated(room(RoomStatus.matched)));
+      app.stream.emit(MatchRoomUpdated(room(RoomStatus.matching)));
       await Future<void>.delayed(Duration.zero);
 
       final left = await app.container.read(matchRoomProvider.notifier).leave();
 
       expect(left, isFalse);
       expect(app.container.read(matchRoomProvider).room, isNotNull);
+    });
+
+    /// 확정 뒤 이탈 — 러닝 세션 서버가 맡은 방은 REST로 나갈 수 없다(5-A·5-C).
+    test('확정된 방은 대기 연결의 RUNNING_LEAVE로 나간다', () async {
+      final app = buildWithRepo();
+      app.container.read(matchRoomProvider.notifier).connect();
+      await Future<void>.delayed(Duration.zero);
+      app.stream.emit(MatchRoomUpdated(room(RoomStatus.matched)));
+      await Future<void>.delayed(Duration.zero);
+
+      final left = await app.container.read(matchRoomProvider.notifier).leave();
+
+      expect(left, isTrue);
+      expect(app.matches.cancelCalls, 0);
+      expect(app.waits.single.leaves, [125]);
+      expect(app.waits.single.closed, isTrue);
+      expect(app.container.read(matchRoomProvider).room, isNull);
+    });
+
+    test('⚠️ 누른 사이 확정됐으면(409) RUNNING_LEAVE로 다시 보낸다', () async {
+      final app = buildWithRepo(cancelFailure: MatchFailure.leaveUnavailable);
+      app.container.read(matchRoomProvider.notifier).connect();
+      await Future<void>.delayed(Duration.zero);
+      app.stream.emit(MatchRoomUpdated(room(RoomStatus.matching)));
+      await Future<void>.delayed(Duration.zero);
+
+      final left = await app.container.read(matchRoomProvider.notifier).leave();
+
+      expect(left, isTrue);
+      expect(app.matches.cancelCalls, 1);
+      // 대기 연결이 없었으니 나가기용 연결을 잠깐 열고 닫는다.
+      expect(app.waits.single.leaves, [125]);
+      expect(app.waits.single.closed, isTrue);
+    });
+
+    test('⚠️ 이미 뛰기 시작했으면 방을 비우지 않는다', () async {
+      final app = buildWithRepo();
+      app.container.read(matchRoomProvider.notifier).connect();
+      await Future<void>.delayed(Duration.zero);
+      app.stream.emit(MatchRoomUpdated(room(RoomStatus.matched)));
+      await Future<void>.delayed(Duration.zero);
+      app.waits.single.leaveOutcomes.add(
+        const LeaveRejected(WsErrorCode.runningLeaveUnavailable),
+      );
+
+      final left = await app.container.read(matchRoomProvider.notifier).leave();
+
+      expect(left, isFalse);
+      expect(app.container.read(matchRoomProvider).room, isNotNull);
+    });
+
+    test('⚠️ 방이 이미 닫혔으면 나간 것으로 본다', () async {
+      final app = buildWithRepo();
+      app.container.read(matchRoomProvider.notifier).connect();
+      await Future<void>.delayed(Duration.zero);
+      app.stream.emit(MatchRoomUpdated(room(RoomStatus.matched)));
+      await Future<void>.delayed(Duration.zero);
+      app.waits.single.leaveOutcomes.add(
+        const LeaveRejected(WsErrorCode.invalidRoomState),
+      );
+
+      final left = await app.container.read(matchRoomProvider.notifier).leave();
+
+      expect(left, isTrue);
+      expect(app.container.read(matchRoomProvider).room, isNull);
+    });
+  });
+
+  /// 확정 뒤 대기 — 출발 통지와 명단 변화는 러닝 WS로만 온다(5-C).
+  group('확정 뒤 대기', () {
+    ({
+      ProviderContainer container,
+      FakeMatchStream stream,
+      List<FakeRoomWaitChannel> waits,
+    })
+    buildWaiting() {
+      final stream = FakeMatchStream();
+      final waits = <FakeRoomWaitChannel>[];
+      final container = ProviderContainer(
+        overrides: [
+          matchStreamProvider.overrideWithValue(stream),
+          roomWaitChannelFactoryProvider.overrideWithValue(
+            (_) => FakeRoomWaitChannel.into(waits),
+          ),
+          userStatusRepositoryProvider.overrideWithValue(
+            FakeUserStatusRepository(),
+          ),
+          // 1·2·4·8초를 실제로 기다릴 수 없다.
+          roomWaitBackoffProvider.overrideWithValue(const [
+            Duration(milliseconds: 1),
+          ]),
+        ],
+      );
+      addTearDown(container.dispose);
+      container.read(matchRoomProvider);
+      return (container: container, stream: stream, waits: waits);
+    }
+
+    Future<
+      ({
+        ProviderContainer container,
+        FakeMatchStream stream,
+        List<FakeRoomWaitChannel> waits,
+      })
+    >
+    confirmed() async {
+      final app = buildWaiting();
+      app.container.read(matchRoomProvider.notifier).connect();
+      await Future<void>.delayed(Duration.zero);
+      app.stream.emit(MatchStarted(room(RoomStatus.matched)));
+      await Future<void>.delayed(Duration.zero);
+      return app;
+    }
+
+    test('확정되면 RUNNING_WAIT을 보낸다', () async {
+      final app = await confirmed();
+
+      expect(app.waits.single.waits, [125]);
+    });
+
+    test('모집 중에는 대기 입장하지 않는다', () async {
+      final app = buildWaiting();
+      app.container.read(matchRoomProvider.notifier).connect();
+      await Future<void>.delayed(Duration.zero);
+      app.stream.emit(MatchRoomUpdated(room(RoomStatus.matching)));
+      await Future<void>.delayed(Duration.zero);
+
+      expect(app.waits, isEmpty);
+    });
+
+    test('같은 방의 갱신마다 다시 열지 않는다', () async {
+      final app = await confirmed();
+      app.stream.emit(MatchRoomUpdated(room(RoomStatus.matched)));
+      await Future<void>.delayed(Duration.zero);
+
+      expect(app.waits, hasLength(1));
+    });
+
+    test('WS로 온 RUNNING_READY로 발사 시각을 잡는다', () async {
+      final app = await confirmed();
+
+      app.waits.single.events_.add(
+        WaitReady(
+          runningRoomId: 125,
+          scheduledStartAt: startAt,
+          startsInMs: 10000,
+        ),
+      );
+      await Future<void>.delayed(Duration.zero);
+
+      final state = app.container.read(matchRoomProvider);
+      expect(state.ready?.runningRoomId, 125);
+      expect(state.launchAt, isNotNull);
+    });
+
+    test('명단 변화로 나간 사람을 뺀다', () async {
+      final app = await confirmed();
+
+      app.waits.single.events_.add(
+        const WaitMembers(runningRoomId: 125, userIds: ['u-0']),
+      );
+      await Future<void>.delayed(Duration.zero);
+
+      final players = app.container.read(matchRoomProvider).room!.players;
+      expect(players.map((it) => it.userId), ['u-0']);
+    });
+
+    test('⚠️ 늦게 온 SSE 갱신이 나간 사람을 되살리지 않는다', () async {
+      // 메인 반영은 러닝 세션 서버보다 몇 초 늦다(5-C).
+      final app = await confirmed();
+      app.waits.single.events_.add(
+        const WaitMembers(runningRoomId: 125, userIds: ['u-0']),
+      );
+      await Future<void>.delayed(Duration.zero);
+
+      app.stream.emit(MatchRoomUpdated(room(RoomStatus.matched)));
+      await Future<void>.delayed(Duration.zero);
+
+      final players = app.container.read(matchRoomProvider).room!.players;
+      expect(players, hasLength(1));
+    });
+
+    test('⚠️ 출발하려고 닫은 방으로는 다시 열지 않는다', () async {
+      // 러닝 연결이 열린 뒤 대기 입장하면 서버가 러닝 연결을 4001로 닫는다.
+      final app = await confirmed();
+
+      await app.container
+          .read(matchRoomProvider.notifier)
+          .releaseWaitForLaunch(125);
+      app.stream.emit(MatchRoomUpdated(room(RoomStatus.matched)));
+      await Future<void>.delayed(Duration.zero);
+
+      expect(app.waits.single.closed, isTrue);
+      expect(app.waits, hasLength(1));
+    });
+
+    test('⚠️ 서버가 방을 아직 모르면 포기하지 않고 다시 보낸다', () async {
+      final app = await confirmed();
+
+      for (var i = 0; i < 6; i++) {
+        app.waits.single.errors_.add(WsErrorCode.runningSessionUnavailable);
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+      }
+
+      // 처음 한 번 + 다시 보낸 여섯 번.
+      expect(app.waits.single.waits, hasLength(7));
     });
   });
 
@@ -841,6 +1069,9 @@ void main() {
         overrides: [
           analyticsProvider.overrideWithValue(analytics),
           matchStreamProvider.overrideWithValue(stream),
+          roomWaitChannelFactoryProvider.overrideWithValue(
+            (_) => FakeRoomWaitChannel(),
+          ),
           matchRepositoryProvider.overrideWithValue(FakeMatchRepository()),
           matchRoomStoreProvider.overrideWithValue(InMemoryMatchRoomStore()),
           userStatusRepositoryProvider.overrideWithValue(
