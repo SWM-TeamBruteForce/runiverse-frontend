@@ -302,18 +302,14 @@ class _SplashPageState extends ConsumerState<SplashPage> {
                             child: Column(
                               mainAxisSize: MainAxisSize.min,
                               children: [
-                                Text(
-                                  AppStrings.splashOffline,
-                                  style: AppTypographyV2.body05.copyWith(
-                                    color: colors.textPrimary,
-                                  ),
-                                ),
-                                const SizedBox(height: AppSpacing.space1),
+                                // 제목 줄을 걷어내 이 문장이 유일한 글줄이다.
+                                // 그래서 보조색이 아니라 본문색으로 둔다 —
+                                // 보조색이면 캡션처럼 읽힌다.
                                 Text(
                                   AppStrings.splashOfflineHint,
                                   textAlign: TextAlign.center,
                                   style: AppTypographyV2.body12.copyWith(
-                                    color: colors.textSecondary,
+                                    color: colors.textPrimary,
                                   ),
                                 ),
                                 const SizedBox(height: AppSpacing.space4),
