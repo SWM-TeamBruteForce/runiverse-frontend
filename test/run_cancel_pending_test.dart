@@ -22,6 +22,9 @@ import 'package:runiverse/features/session/domain/track_point.dart';
 import 'package:runiverse/features/session/presentation/run_session_provider.dart';
 import 'package:runiverse/features/session/presentation/running_connection_provider.dart';
 import 'package:runiverse/features/session/domain/finish_outcome.dart';
+import 'package:runiverse/features/session/domain/room_wait_channel.dart';
+
+import 'fake_room_wait_channel.dart';
 
 /// 아직 시작하지 않은 방을 **서버에서 없애기**(`POST /match-rooms/leave`).
 ///
@@ -92,6 +95,7 @@ void main() {
   group('연결 컨트롤러', () {
     late _TrackedChannel channel;
     late FakeRunningRoomRepository room;
+    late FakeRoomWaitChannel wait;
 
     Future<ProviderContainer> makeContainer() async {
       final tokens = InMemoryTokenStore();
@@ -103,39 +107,48 @@ void main() {
       );
       channel = _TrackedChannel();
       room = FakeRunningRoomRepository(roomId: 77);
+      wait = FakeRoomWaitChannel();
       return ProviderContainer.test(
         overrides: [
           tokenStoreProvider.overrideWithValue(tokens),
           trackRepositoryProvider.overrideWithValue(FakeTrackRepository()),
           runningRoomRepositoryProvider.overrideWithValue(room),
           runningChannelFactoryProvider.overrideWithValue((_) => channel),
+          roomWaitChannelFactoryProvider.overrideWithValue((_) => wait),
         ],
       );
     }
 
-    test('서버에 취소를 보내고 연결도 내려놓는다', () async {
+    test('러닝 WS RUNNING_LEAVE로 나가고 연결도 내려놓는다', () async {
+      // 러닝 세션 서버가 맡은 뒤로 혼자 달리기는 만들자마자 확정이라 REST
+      // 나가기는 늘 409다(명세 5-A).
       final container = await makeContainer();
       final connection = container.read(runningConnectionProvider.notifier);
       await connection.reopen(77, matched: false);
 
-      final ok = await connection.cancelPending();
+      final ok = await connection.cancelPending(77);
 
       expect(ok, isTrue);
-      expect(room.cancels, 1);
+      expect(wait.leaves, [77]);
+      expect(room.cancels, 0);
       expect(channel.closed, isTrue);
+      expect(wait.closed, isTrue);
       expect(container.read(runningConnectionProvider).room, isNull);
     });
 
-    test('⚠️ 취소가 실패해도 던지지 않는다', () async {
+    test('⚠️ 나가기가 거절돼도 던지지 않는다', () async {
       // 준비 화면에 사용자를 가둘 이유가 없다. 남은 방은 다음 시작의 409
       // 정리 경로가 다시 맡는다.
       final container = await makeContainer();
       final connection = container.read(runningConnectionProvider.notifier);
-      room.cancelFailure = RunningRoomFailure.network;
+      wait.leaveOutcomes.add(
+        const LeaveRejected(WsErrorCode.runningLeaveUnavailable),
+      );
 
-      final ok = await connection.cancelPending();
+      final ok = await connection.cancelPending(77);
 
       expect(ok, isFalse);
+      expect(wait.closed, isTrue);
     });
   });
 }

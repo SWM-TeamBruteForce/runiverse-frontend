@@ -458,6 +458,7 @@ class _MatchRegisterPageState extends ConsumerState<MatchRegisterPage> {
       // 뜻이라 재시도를 막는 문구인데, 여기는 서버가 답은 했지만 읽지 못한
       // 경우다. 사용자가 할 일이 달라 문구도 달라야 한다.
       MatchFailure.nothingToCancel ||
+      MatchFailure.leaveUnavailable ||
       MatchFailure.unknown => AppStrings.matchFailedUnknown,
     };
 

@@ -178,17 +178,21 @@ class _MatchCountdownPageState extends ConsumerState<MatchCountdownPage> {
 
     // ⚠️ 연결을 기다리지 않는다. 기다리면 출발이 그만큼 늦고, 늦게 붙어도
     // 좌표는 쌓였다가 한꺼번에 올라간다.
-    unawaited(
-      ref
-          .read(runningConnectionProvider.notifier)
-          .openMatched(
-            room.runningRoomId,
-            targetDistanceMeters: room.targetDistanceMeters,
-            type: room.type,
-            // 명단이 비어 있으면 상태 조회로 세운 대타 방이라 인원을 모른다.
-            playerCount: room.players.isEmpty ? null : room.players.length,
-          ),
-    );
+    //
+    // ⚠️ **대기 연결을 먼저 닫는다.** 러닝 연결이 `RUNNING_START`를 보낼 때
+    // 대기 연결이 살아 있으면 서버가 둘 중 하나를 4001로 닫는다(명세 5-C).
+    final matchRoom = ref.read(matchRoomProvider.notifier);
+    final connection = ref.read(runningConnectionProvider.notifier);
+    unawaited(() async {
+      await matchRoom.releaseWaitForLaunch(room.runningRoomId);
+      await connection.openMatched(
+        room.runningRoomId,
+        targetDistanceMeters: room.targetDistanceMeters,
+        type: room.type,
+        // 명단이 비어 있으면 상태 조회로 세운 대타 방이라 인원을 모른다.
+        playerCount: room.players.isEmpty ? null : room.players.length,
+      );
+    }());
     // 신호가 있으면 지금, 없으면 첫 신호에 출발한다. 서버는 이미 시작했다.
     unawaited(ref.read(runSessionControllerProvider.notifier).startWhenReady());
 

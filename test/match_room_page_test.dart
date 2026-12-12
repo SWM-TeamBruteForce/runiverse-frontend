@@ -23,6 +23,9 @@ import 'package:runiverse/features/notification/presentation/notification_provid
 import 'package:runiverse/features/session/data/fake_user_status_repository.dart';
 import 'package:runiverse/features/session/domain/user_status.dart';
 import 'package:runiverse/features/session/presentation/user_status_provider.dart';
+import 'package:runiverse/features/session/presentation/running_connection_provider.dart';
+
+import 'fake_room_wait_channel.dart';
 
 /// 대기방 (S10) — **무엇을 보여주고, 나갈 때 무엇을 알리는가.**
 ///
@@ -86,12 +89,17 @@ void main() {
   ///
   /// ⚠️ `pumpAndSettle`을 쓰지 못한다. 카운트다운이 1초 타이머를 계속 돌려
   /// 화면이 영영 잠잠해지지 않는다.
-  Future<({FakeMatchStream stream, FakeMatchRepository matches})> pumpRoom(
-    WidgetTester tester, {
-    required RoomInfo snapshot,
-  }) async {
+  Future<
+    ({
+      FakeMatchStream stream,
+      FakeMatchRepository matches,
+      List<FakeRoomWaitChannel> waits,
+    })
+  >
+  pumpRoom(WidgetTester tester, {required RoomInfo snapshot}) async {
     final stream = FakeMatchStream();
     final matches = FakeMatchRepository();
+    final waits = <FakeRoomWaitChannel>[];
 
     await tester.pumpWidget(
       ProviderScope(
@@ -102,6 +110,9 @@ void main() {
             FakeAppVersionRepository(),
           ),
           matchStreamProvider.overrideWithValue(stream),
+          roomWaitChannelFactoryProvider.overrideWithValue(
+            (_) => FakeRoomWaitChannel.into(waits),
+          ),
           // 채팅 버튼이 보이는 순간 chatProvider가 서고, 그것이 진짜 저장소를
           // 세운다 — 서버 주소가 없는 테스트에서는 거기서 죽는다.
           chatRepositoryProvider.overrideWithValue(FakeChatRepository()),
@@ -142,7 +153,7 @@ void main() {
     await tester.pump();
     await tester.pump();
 
-    return (stream: stream, matches: matches);
+    return (stream: stream, matches: matches, waits: waits);
   }
 
   Future<void> tick(WidgetTester tester) async {
@@ -171,6 +182,9 @@ void main() {
               FakeAppVersionRepository(),
             ),
             matchStreamProvider.overrideWithValue(FakeMatchStream()),
+            roomWaitChannelFactoryProvider.overrideWithValue(
+              (_) => FakeRoomWaitChannel(),
+            ),
             chatRepositoryProvider.overrideWithValue(FakeChatRepository()),
             matchRepositoryProvider.overrideWithValue(FakeMatchRepository()),
             userStatusRepositoryProvider.overrideWithValue(
@@ -409,7 +423,8 @@ void main() {
       expect(find.byType(MatchRoomPage), findsOneWidget);
     });
 
-    testWidgets('나가겠다고 하면 취소를 보내고 스트림을 닫는다', (tester) async {
+    testWidgets('나가겠다고 하면 RUNNING_LEAVE를 보내고 스트림을 닫는다', (tester) async {
+      // 확정된 방은 REST로 나갈 수 없다 — 러닝 WS로 나간다(명세 5-C).
       final app = await pumpRoom(
         tester,
         snapshot: room(status: RoomStatus.matched, closeAt: closedAlready),
@@ -420,7 +435,8 @@ void main() {
       await tester.tap(find.text(AppStrings.matchRoomLeaveConfirm));
       await tick(tester);
 
-      expect(app.matches.cancelCalls, 1);
+      expect(app.matches.cancelCalls, 0);
+      expect(app.waits.expand((it) => it.leaves), isNotEmpty);
       // 남겨두면 지난 방의 이벤트가 계속 올라온다.
       expect(app.stream.isConnected, isFalse);
     });
