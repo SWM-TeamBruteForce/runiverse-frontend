@@ -15,8 +15,28 @@ import 'package:runiverse/features/matching/domain/match_stream.dart';
 import 'package:runiverse/features/matching/domain/room_info.dart';
 import 'package:runiverse/features/matching/domain/run_launch.dart';
 import 'package:runiverse/features/matching/presentation/match_register_provider.dart';
+import 'package:runiverse/core/network/ws_message.dart';
+import 'package:runiverse/features/session/domain/room_wait_channel.dart';
 import 'package:runiverse/features/session/domain/user_status.dart';
+import 'package:runiverse/features/session/presentation/running_connection_provider.dart';
 import 'package:runiverse/features/session/presentation/user_status_provider.dart';
+
+/// 대기 입장·나가기를 다시 보내는 간격. 대기 입장은 마지막 값으로 **계속**
+/// 보낸다.
+///
+/// ⚠️ **대기 입장은 포기하지 않는다**(명세 5-C · D-101).
+/// `RUNNING_SESSION_UNAVAILABLE`은 확정이 러닝 세션 서버에 아직 닿지 않았다는
+/// 뜻이라 몇 초면 풀린다 — 그만두면 출발 통지를 영영 못 받는다.
+///
+/// **테스트가 갈아 끼운다.** 몇 초씩 실제로 기다리게 할 수 없다.
+final roomWaitBackoffProvider = Provider<List<Duration>>(
+  (ref) => const [
+    Duration(seconds: 1),
+    Duration(seconds: 2),
+    Duration(seconds: 4),
+    Duration(seconds: 8),
+  ],
+);
 
 final matchStreamProvider = Provider<MatchStream>(
   // ⚠️ `dioProvider`를 넘기지 않는다. 이 스트림은 자기 클라이언트를 따로 쓴다.
@@ -168,6 +188,34 @@ class MatchRoomController extends Notifier<MatchRoomState> {
   /// 선을 넘으므로 지금까지처럼 곧바로 다시 붙는다.
   static const _healthyConnection = Duration(minutes: 1);
 
+  // ── 확정 뒤 대기 (러닝 WS) ───────────────────────────────────
+
+  /// 확정된 방의 대기 연결. 출발 전까지만 있다.
+  ///
+  /// 러닝 세션 서버가 맡은 방은 `RUNNING_READY`·명단 변화를 SSE가 아니라
+  /// 이 연결로 보낸다(명세 5-C). 채팅은 그대로 SSE다.
+  RoomWaitChannel? _wait;
+
+  /// [_wait]가 대기 입장한 방.
+  int? _waitRoomId;
+
+  /// 출발하려고 대기를 내려놓은 방. **그 방으로는 다시 열지 않는다.**
+  ///
+  /// ⚠️ 러닝 연결이 열린 뒤에 대기 연결이 `RUNNING_WAIT`을 보내면 서버가
+  /// **러닝 연결을 4001로 닫는다** — 같은 사용자의 마지막 연결만 남긴다.
+  /// 출발 직후에도 SSE가 잠시 살아 있어 확정된 방 통지가 또 올 수 있다.
+  int? _launchedRoomId;
+
+  /// 나간 방. 메인 서버의 상태 조회가 몇 초 늦게 따라오므로(명세 5-C
+  /// `RUNNING_LEAVE`), 그 사이 옛 값으로 대기실이 되살아나지 않게 막는다.
+  int? _leftRoomId;
+
+  /// 대기 입장을 다시 보내는 예약.
+  Timer? _waitRetry;
+  var _waitAttempt = 0;
+
+  List<Duration> get _waitBackoff => ref.read(roomWaitBackoffProvider);
+
   @override
   MatchRoomState build() {
     // ⚠️ Riverpod 3은 기본이 auto-dispose다. 보는 화면이 잠깐 없어지는 순간
@@ -185,6 +233,7 @@ class MatchRoomController extends Notifier<MatchRoomState> {
       // 타이머는 provider보다 오래 산다. 두면 버려진 뒤에 깨어나 `ref`를 만진다.
       _cancelRetry();
       unawaited(_stop());
+      unawaited(_closeWait());
     });
     return const MatchRoomState();
   }
@@ -194,6 +243,10 @@ class MatchRoomController extends Notifier<MatchRoomState> {
     // ⚠️ 못 읽었으면 아무것도 하지 않는다. 상태 조회가 한 번 실패했다고 살아
     // 있는 연결을 버리면 그사이에 오는 확정 통지를 놓친다.
     if (status == null) return;
+
+    // ⚠️ **방금 나간 방이면 붙지 않는다.** 메인 반영이 몇 초 늦어 상태 조회가
+    // 아직 그 방을 `READY`로 줄 수 있다 — 붙으면 나간 대기실이 되살아난다.
+    if (_leftRoomId != null && status.roomId == _leftRoomId) return;
 
     final wants = switch (status) {
       UserStatusWaiting() => true,
@@ -362,34 +415,37 @@ class MatchRoomController extends Notifier<MatchRoomState> {
       case RoomChatDeleted(:final chat):
         _emitChat(ChatChangeKind.deleted, chat);
       case RunningReady():
-        // ⚠️ **내 방의 통지인지 먼저 본다.**
-        //
-        // 이 이벤트 하나가 발사 시각을 통째로 정한다. 남의 방 통지를 그대로
-        // 받으면 `startsInMs`가 0(이미 시작 시각이 지난 방)일 때 **받는 즉시**
-        // 출발해 버린다 — 내 러닝은 아직 몇 분 남았는데도.
-        //
-        // 대조 기준은 들고 있는 방, 없으면 상태 조회다. 둘 다 모르면 판단하지
-        // 않고 받는다 — 스냅샷보다 이 통지가 먼저 오는 순서가 있을 수 있다.
-        final expected =
-            state.room?.runningRoomId ?? ref.read(userStatusProvider)?.roomId;
-        if (expected != null && expected != event.runningRoomId) {
-          debugPrint(
-            '[match] 내 방의 시작 통지가 아니다 · 받은 ${event.runningRoomId} · '
-            '내 방 $expected',
-          );
-          return;
-        }
-
-        // 받은 순간을 기준으로 발사 시각을 잡는다. `scheduledStartAt`을 그대로
-        // 쓰면 기기 시계가 어긋난 만큼 출발이 어긋난다.
-        state = state.copyWith(
-          ready: event,
-          launchAt: DateTime.now().add(
-            Duration(milliseconds: event.startsInMs),
-          ),
-          failure: null,
-        );
+        _applyReady(event);
     }
+  }
+
+  /// 시작 통지를 들인다. 매칭 SSE로 왔든 대기 연결로 왔든 같다.
+  void _applyReady(RunningReady event) {
+    // ⚠️ **내 방의 통지인지 먼저 본다.**
+    //
+    // 이 이벤트 하나가 발사 시각을 통째로 정한다. 남의 방 통지를 그대로
+    // 받으면 `startsInMs`가 0(이미 시작 시각이 지난 방)일 때 **받는 즉시**
+    // 출발해 버린다 — 내 러닝은 아직 몇 분 남았는데도.
+    //
+    // 대조 기준은 들고 있는 방, 없으면 상태 조회다. 둘 다 모르면 판단하지
+    // 않고 받는다 — 스냅샷보다 이 통지가 먼저 오는 순서가 있을 수 있다.
+    final expected =
+        state.room?.runningRoomId ?? ref.read(userStatusProvider)?.roomId;
+    if (expected != null && expected != event.runningRoomId) {
+      debugPrint(
+        '[match] 내 방의 시작 통지가 아니다 · 받은 ${event.runningRoomId} · '
+        '내 방 $expected',
+      );
+      return;
+    }
+
+    // 받은 순간을 기준으로 발사 시각을 잡는다. `scheduledStartAt`을 그대로
+    // 쓰면 기기 시계가 어긋난 만큼 출발이 어긋난다.
+    state = state.copyWith(
+      ready: event,
+      launchAt: DateTime.now().add(Duration(milliseconds: event.startsInMs)),
+      failure: null,
+    );
   }
 
   /// 받은 채팅을 채팅 화면으로 흘린다. **어느 방 것인지는 거기서 가린다** —
@@ -438,6 +494,15 @@ class MatchRoomController extends Notifier<MatchRoomState> {
     // 무시만 하고 **연결은 끊지 않는다.** 끊으면 상태가 확정이라 곧바로 다시
     // 붙고, 같은 스냅샷을 또 받아 되풀이가 된다. 화면은 상태 조회가 이끈다.
     if (room.status == RoomStatus.finished) return;
+
+    // ⚠️ **나간 방은 받지 않는다.** 메인 반영이 늦어 SSE가 그 방을 아직
+    // 확정으로 실어 올 수 있다([_leftRoomId]).
+    if (room.runningRoomId == _leftRoomId) return;
+
+    // ⚠️ **명단은 대기 연결이 정본이다.** 확정 뒤 나간 사람은 러닝 세션
+    // 서버가 먼저 알고, 메인(SSE)은 몇 초 뒤에 따라온다 — 그 사이 SSE 갱신이
+    // 나간 사람을 되살리지 않게 거른다.
+    room = _withWaitMembers(room);
 
     if (room.status == RoomStatus.cancelled) {
       // 참가자가 모두 빠졌다. 들고 있을 방이 없다.
@@ -509,6 +574,154 @@ class MatchRoomController extends Notifier<MatchRoomState> {
             justMatched: justMatched || state.justMatched,
             failure: null,
           );
+
+    // 확정됐으면 러닝 WS에 대기 입장한다. 출발 통지가 그쪽으로만 온다.
+    _syncWait(room);
+  }
+
+  // ── 확정 뒤 대기 ──────────────────────────────────────────────
+
+  /// 대기 연결이 마지막으로 준 명단. [_waitRoomId]의 것이다.
+  List<String>? _waitMembers;
+
+  /// 확정된 방이면 대기 연결을 연다. **방마다 한 번.**
+  void _syncWait(RoomInfo room) {
+    final roomId = room.runningRoomId;
+    if (room.status != RoomStatus.matched) return;
+    if (roomId == _launchedRoomId || roomId == _leftRoomId) return;
+    if (_wait != null && _waitRoomId == roomId) return;
+    unawaited(_openWait(roomId));
+  }
+
+  Future<void> _openWait(int roomId) async {
+    await _closeWait();
+    if (!ref.mounted) return;
+
+    debugPrint('[match] 방 $roomId 대기 입장');
+    final channel = ref.read(roomWaitChannelFactoryProvider)(_waitToken);
+    _wait = channel;
+    _waitRoomId = roomId;
+    _waitMembers = null;
+    _waitAttempt = 0;
+    channel.events.listen(_onWaitEvent);
+    channel.errors.listen(_onWaitError);
+    await channel.wait(roomId);
+  }
+
+  /// 대기 연결에 넘기는 토큰. 러닝 연결과 같은 법으로 읽는다.
+  Future<String?> _waitToken({bool refresh = false}) async {
+    if (refresh) return ref.read(tokenRefresherProvider).refresh();
+    return (await ref.read(tokenStoreProvider).read()).accessToken;
+  }
+
+  void _onWaitEvent(WaitEvent event) {
+    if (!ref.mounted || event.runningRoomId != _waitRoomId) return;
+    switch (event) {
+      case WaitReady(:final scheduledStartAt, :final startsInMs):
+        _applyReady(
+          RunningReady(
+            runningRoomId: event.runningRoomId,
+            scheduledStartAt: scheduledStartAt,
+            startsInMs: startsInMs,
+          ),
+        );
+      case WaitMembers(:final userIds):
+        _waitAttempt = 0;
+        _waitMembers = userIds;
+        final room = state.room;
+        if (room != null && room.runningRoomId == event.runningRoomId) {
+          state = state.copyWith(room: _withWaitMembers(room));
+        }
+    }
+  }
+
+  void _onWaitError(WsErrorCode code) {
+    if (!ref.mounted) return;
+    switch (code) {
+      // 확정이 러닝 세션 서버에 아직 안 닿았다. 간격을 두고 다시 보낸다.
+      case WsErrorCode.runningSessionUnavailable:
+        _scheduleWaitRetry();
+      // 이 방에 더는 내 자리가 없다. 상태를 다시 읽으면 홈으로 간다.
+      case WsErrorCode.notRoomPlayer || WsErrorCode.invalidRoomState:
+        debugPrint('[match] 대기 입장이 거절됐다 · $code · 상태를 다시 읽는다');
+        unawaited(_closeWait());
+        unawaited(ref.read(userStatusProvider.notifier).refresh());
+      default:
+        break;
+    }
+  }
+
+  void _scheduleWaitRetry() {
+    if (_waitRetry != null) return;
+    final roomId = _waitRoomId;
+    if (roomId == null) return;
+    final wait = _waitBackoff[_waitAttempt.clamp(0, _waitBackoff.length - 1)];
+    _waitAttempt++;
+    debugPrint('[match] 서버가 방을 아직 모른다 · $wait 뒤 다시 대기 입장');
+    _waitRetry = Timer(wait, () {
+      _waitRetry = null;
+      final channel = _wait;
+      if (!ref.mounted || channel == null || _waitRoomId != roomId) return;
+      unawaited(channel.wait(roomId));
+    });
+  }
+
+  /// 대기 연결이 준 명단으로 [room]의 참가자를 거른다. 팀 평균도 다시 센다.
+  ///
+  /// ⚠️ **이름·사진·페이스는 `RoomInfo`의 것을 쓴다.** 대기 명단은 누가
+  /// 남았는지만 정한다(명세 5-C). 명단이 비어 있는 대타 방은 건드리지 않는다
+  /// — 비어 있는 것은 "아무도 없다"가 아니라 "모른다"다.
+  RoomInfo _withWaitMembers(RoomInfo room) {
+    final members = _waitMembers;
+    if (members == null ||
+        room.runningRoomId != _waitRoomId ||
+        room.players.isEmpty) {
+      return room;
+    }
+    final kept = [
+      for (final player in room.players)
+        if (members.contains(player.userId)) player,
+    ];
+    if (kept.length == room.players.length) return room;
+
+    final paces = [
+      for (final player in kept)
+        if (player.averagePaceSecondsPerKm != null)
+          player.averagePaceSecondsPerKm!,
+    ];
+    return RoomInfo(
+      runningRoomId: room.runningRoomId,
+      status: room.status,
+      scheduledStartAt: room.scheduledStartAt,
+      players: kept,
+      type: room.type,
+      closeAt: room.closeAt,
+      targetDistanceMeters: room.targetDistanceMeters,
+      teamAveragePaceSecondsPerKm: paces.isEmpty
+          ? null
+          : (paces.reduce((a, b) => a + b) / paces.length).round(),
+      invitations: room.invitations,
+    );
+  }
+
+  /// 출발 직전에 부른다. **대기 연결을 닫고, 그 방으로는 다시 열지 않는다.**
+  ///
+  /// ⚠️ **러닝 연결을 열기 전에 끝나야 한다.** 둘이 겹치면 서버가 먼저 연
+  /// 쪽을 4001로 닫는데, 앱은 4001을 "다른 기기가 이어받았다"로 읽는다
+  /// (명세 5-C).
+  Future<void> releaseWaitForLaunch(int runningRoomId) async {
+    _launchedRoomId = runningRoomId;
+    await _closeWait();
+  }
+
+  Future<void> _closeWait() async {
+    _waitRetry?.cancel();
+    _waitRetry = null;
+    final channel = _wait;
+    _wait = null;
+    _waitRoomId = null;
+    _waitMembers = null;
+    await channel?.close();
   }
 
   /// 확정 연출을 띄운 뒤에 부른다. 같은 확정으로 두 번 축하하지 않는다.
@@ -533,20 +746,28 @@ class MatchRoomController extends Notifier<MatchRoomState> {
     // 수 있다 — 누른 순간의 단계를 센다.
     final leaving = state.room;
     final stage = _cancelStage(leaving);
+
+    // ⚠️ **확정된 방은 REST로 나갈 수 없다.** 러닝 세션 서버가 맡은 뒤로는
+    // `409 MATCH_LEAVE_UNAVAILABLE`이 온다 — 처음부터 러닝 WS로 나간다.
+    if (leaving != null && leaving.status == RoomStatus.matched) {
+      return _leaveConfirmed(leaving.runningRoomId, leaving, stage);
+    }
+
     try {
       await ref.read(matchRepositoryProvider).cancel();
       // ⚠️ 여기서만 남긴다. 아래 `nothingToCancel` 은 **이미 취소된 것**이라
       // 거기서도 남기면 한 번의 취소가 두 번 세어진다.
-      unawaited(
-        ref
-            .read(analyticsProvider)
-            .matchCancel(
-              stage: stage,
-              distanceMeters: leaving?.targetDistanceMeters,
-              slotStartAt: leaving?.scheduledStartAt,
-            ),
-      );
+      _logCancel(leaving, stage);
     } on MatchException catch (error) {
+      // ⚠️ **누른 사이에 확정됐다.** 모집 중에 보냈는데 서버에 닿기 전에
+      // 마감됐으면 이 답이 온다 — 같은 나가기를 러닝 WS로 다시 보낸다(5-A).
+      if (error.failure == MatchFailure.leaveUnavailable) {
+        final roomId =
+            leaving?.runningRoomId ?? ref.read(userStatusProvider)?.roomId;
+        if (roomId != null) return _leaveConfirmed(roomId, leaving, stage);
+        await ref.read(userStatusProvider.notifier).refresh();
+        return false;
+      }
       // 러닝이 이미 시작됐다 — 나가지 못한 것이 맞지만, 여기서 할 일은
       // 재시도가 아니라 **앱이 늦게 아는 상태를 따라잡는 것**이다. 다시 읽으면
       // `RUNNING`이 올라오고 화면이 러닝으로 옮겨간다.
@@ -572,6 +793,95 @@ class MatchRoomController extends Notifier<MatchRoomState> {
     return true;
   }
 
+  /// 확정된 방에서 나간다 — 러닝 WS `RUNNING_LEAVE`(명세 5-C).
+  ///
+  /// 대기 연결이 붙어 있으면 그것으로, 없으면 나가기용 연결을 잠깐 연다.
+  ///
+  /// ## 거절마다 할 일이 다르다
+  ///
+  /// - 서버가 방을 아직 모른다(`RUNNING_SESSION_UNAVAILABLE`)·답이 없다 —
+  ///   잠시 뒤 다시 보낸다. 두 번째가 이미 나간 뒤에 닿으면 `NOT_ROOM_PLAYER`
+  ///   인데, 채널이 그것을 나간 것으로 읽는다.
+  /// - 방이 이미 끝났다(`INVALID_ROOM_STATE`) — 나간 것과 같다. 홈으로.
+  /// - 이미 뛰기 시작했다(`RUNNING_LEAVE_UNAVAILABLE`) — 상태를 다시 읽으면
+  ///   `RUNNING`이 올라오고 화면이 러닝으로 옮겨간다. 그만두려면 러닝
+  ///   화면에서 끝낸다.
+  Future<bool> _leaveConfirmed(
+    int roomId,
+    RoomInfo? leaving,
+    String stage,
+  ) async {
+    final attached = _waitRoomId == roomId ? _wait : null;
+    final channel =
+        attached ?? ref.read(roomWaitChannelFactoryProvider)(_waitToken);
+
+    LeaveOutcome outcome = const LeaveUnconfirmed();
+    try {
+      for (var attempt = 0; attempt < _leaveAttempts; attempt++) {
+        outcome = await channel.leave(roomId);
+        final retry =
+            outcome is LeaveUnconfirmed ||
+            (outcome is LeaveRejected &&
+                outcome.code == WsErrorCode.runningSessionUnavailable);
+        if (!retry || attempt == _leaveAttempts - 1) break;
+        await Future<void>.delayed(
+          _waitBackoff[attempt.clamp(0, _waitBackoff.length - 1)],
+        );
+      }
+    } finally {
+      if (attached == null) await channel.close();
+    }
+    if (!ref.mounted) return false;
+
+    switch (outcome) {
+      case LeaveConfirmed():
+        _logCancel(leaving, stage);
+      case LeaveRejected(code: WsErrorCode.invalidRoomState):
+        debugPrint('[match] 방이 이미 닫혔다 · 나간 것으로 본다');
+      case LeaveRejected(code: WsErrorCode.runningLeaveUnavailable):
+        debugPrint('[match] 이미 뛰기 시작했다 · 상태를 다시 읽는다');
+        await ref.read(userStatusProvider.notifier).refresh();
+        return false;
+      case LeaveRejected() || LeaveUnconfirmed():
+        debugPrint('[match] 나가지 못했다 · $outcome');
+        return false;
+    }
+
+    _leftRoomId = roomId;
+    await disconnect();
+    if (!ref.mounted) return true;
+    await ref.read(matchRoomStoreProvider).clear();
+    await _refreshUntilLeft(roomId);
+    return true;
+  }
+
+  /// 나가기를 몇 번까지 보내나. 넘으면 실패로 돌려준다 — 사용자가 다시 누른다.
+  static const _leaveAttempts = 4;
+
+  /// 상태 조회가 나간 방을 놓을 때까지 다시 읽는다.
+  ///
+  /// ⚠️ **메인 반영은 몇 초 뒤다**(명세 5-C). 한 번만 읽으면 홈이 나간 방을
+  /// 확정으로 다시 그린다. 1초 간격으로 몇 번 읽고, 그래도 남아 있으면
+  /// 다음 포그라운드 복귀가 맡는다.
+  Future<void> _refreshUntilLeft(int roomId) async {
+    for (var attempt = 0; attempt < 6; attempt++) {
+      if (!ref.mounted) return;
+      final status = await ref.read(userStatusProvider.notifier).refresh();
+      if (status != null && status.roomId != roomId) return;
+      await Future<void>.delayed(const Duration(seconds: 1));
+    }
+  }
+
+  void _logCancel(RoomInfo? leaving, String stage) => unawaited(
+    ref
+        .read(analyticsProvider)
+        .matchCancel(
+          stage: stage,
+          distanceMeters: leaving?.targetDistanceMeters,
+          slotStartAt: leaving?.scheduledStartAt,
+        ),
+  );
+
   /// `match_cancel` 의 `cancel_stage`. 값의 뜻은 `Analytics.matchCancel` 참조.
   ///
   /// 확정 판정은 `match_confirmed`·`match_failed` 와 같다([_applyRoom]) —
@@ -594,6 +904,7 @@ class MatchRoomController extends Notifier<MatchRoomState> {
     // 있는데, 그대로 두면 나간 뒤에 살아나 없는 방에 붙으려 든다.
     _cancelRetry();
     await _stop();
+    await _closeWait();
     // ⚠️ 닫는 동안 provider가 버려졌을 수 있다. 그때 state를 건드리면 던진다.
     if (!ref.mounted) return;
     state = const MatchRoomState();

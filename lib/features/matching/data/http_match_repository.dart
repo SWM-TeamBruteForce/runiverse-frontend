@@ -255,6 +255,9 @@ class HttpMatchRepository implements MatchRepository {
       ),
       'MATCH_ALREADY_IN_PROGRESS' || 'RUNNING_ALREADY_IN_PROGRESS' =>
         const MatchException(MatchFailure.alreadyInProgress),
+      'MATCH_LEAVE_UNAVAILABLE' => const MatchException(
+        MatchFailure.leaveUnavailable,
+      ),
       'MATCH_ALREADY_STARTED' => const MatchException(
         MatchFailure.alreadyStarted,
       ),

@@ -316,7 +316,9 @@ class _RunPreparePageState extends ConsumerState<RunPreparePage> {
     final pending = _pendingSolo;
 
     if (pending != null) {
-      await ref.read(runningConnectionProvider.notifier).cancelPending();
+      await ref
+          .read(runningConnectionProvider.notifier)
+          .cancelPending(pending.runningRoomId);
       // 방이 없어졌으니 서버가 아는 상태도 달라졌다. 홈이 옛 값으로 배너를
       // 그리지 않도록 여기서 다시 읽는다.
       await ref.read(userStatusProvider.notifier).refresh();

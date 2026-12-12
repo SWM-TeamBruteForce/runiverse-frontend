@@ -47,6 +47,8 @@ import 'package:runiverse/features/session/presentation/user_status_provider.dar
 import 'package:wakelock_plus/wakelock_plus.dart';
 import 'package:wakelock_plus_platform_interface/wakelock_plus_platform_interface.dart';
 
+import 'fake_room_wait_channel.dart';
+
 /// 출발 시각이 오면 **어느 화면에 있든** 러닝으로 데려간다.
 ///
 /// ## ⚠️ 이게 없으면 러닝을 통째로 놓친다
@@ -107,6 +109,9 @@ void main() {
             ),
           ),
           matchStreamProvider.overrideWithValue(stream),
+          roomWaitChannelFactoryProvider.overrideWithValue(
+            (_) => FakeRoomWaitChannel(),
+          ),
           // 채팅 버튼이 보이는 순간 chatProvider가 서고, 그것이 진짜 저장소를
           // 세운다 — 서버 주소가 없는 테스트에서는 거기서 죽는다.
           chatRepositoryProvider.overrideWithValue(FakeChatRepository()),

@@ -29,6 +29,9 @@ import 'package:runiverse/features/session/domain/location_repository.dart';
 import 'package:runiverse/features/session/domain/user_status.dart';
 import 'package:runiverse/features/session/presentation/run_session_provider.dart';
 import 'package:runiverse/features/session/presentation/user_status_provider.dart';
+import 'package:runiverse/features/session/presentation/running_connection_provider.dart';
+
+import 'fake_room_wait_channel.dart';
 
 /// 대기방의 채팅 버튼 — **그리고 채팅을 열어 둔 사이의 자동 이동.**
 ///
@@ -100,6 +103,9 @@ void main() {
             FakeAppVersionRepository(),
           ),
           matchStreamProvider.overrideWithValue(stream),
+          roomWaitChannelFactoryProvider.overrideWithValue(
+            (_) => FakeRoomWaitChannel(),
+          ),
           // 채팅 버튼이 보이는 순간 chatProvider가 서고, 그것이 진짜 저장소를
           // 세운다 — 서버 주소가 없는 테스트에서는 거기서 죽는다.
           chatRepositoryProvider.overrideWithValue(FakeChatRepository()),
